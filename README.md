@@ -1,4 +1,4 @@
-# 🔍 supabase_enum.py
+# 🔍 supabase-enum.py
 
 Herramienta de enumeración de schema y columnas para proyectos **Supabase** mediante técnicas de error-based enumeration sobre la API REST de PostgREST.
 
