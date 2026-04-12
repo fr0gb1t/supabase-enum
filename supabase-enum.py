@@ -267,9 +267,15 @@ def fase_consulta_detallada(session, base, headers, tablas):
             print(f"    Respuesta no JSON: {body[:120]}")
         print()
 
-def fase_columnas(session, base, headers, tablas, col_wordlist, threads, rate):
+def fase_columnas(session, base, headers, tablas, col_wordlist, threads, rate, debug=False, method="select"):
     """
-    Descubre columnas via INSERT error-based:
+    Descubre columnas via SELECT o INSERT error-based:
+
+    Método SELECT (recomendado):
+      42703 -> columna no existe -> ignorar
+      200   -> columna existe ([] o datos)
+
+    Método INSERT (legacy):
       PGRST204 -> columna no existe  -> ignorar
       42501    -> RLS bloqueo        -> columna existe
       23xxx    -> constraint         -> columna existe
@@ -278,33 +284,124 @@ def fase_columnas(session, base, headers, tablas, col_wordlist, threads, rate):
     if not tablas or not col_wordlist:
         return {}
 
-    print(c(C.BLUE, "[*] Fase extra - Enumeracion de columnas via error-based INSERT"))
-    print("    Manda INSERTs con cada nombre de columna y lee el error\n")
+    method_name = "SELECT con ?select=" if method == "select" else "INSERT error-based"
+    print(c(C.BLUE, f"[*] Fase extra - Enumeracion de columnas via {method_name}"))
+    print("    Busca columnas analizando errores de PostgreSQL\n")
 
     resultados = {}
     lock        = threading.Lock()
     delay       = 1.0 / rate if rate > 0 else 0
 
-    def probe_col(tabla, col):
+    def probe_col_select(tabla, col):
+        """
+        Enumera columnas via SELECT: si la columna no existe, PostgREST devuelve 42703
+        NOTA: SELECT es menos confiable que INSERT con RLS presente.
+        """
+        time.sleep(delay)
+        status, body = req_get(session, f"{base}/{tabla}?select={col}", headers)
+
+        if body is None:
+            return tabla, col, None, status, body
+
+        # Código 42703 = columna no existe en PostgreSQL (definitivo)
+        if "42703" in body:
+            return tabla, col, None, status, body
+
+        # Otros errores PostgreSQL que indican que la columna existe pero hay otro problema
+        if "42501" in body or "row-level security" in body.lower():
+            return tabla, col, "RLS", status, body
+
+        if "42701" in body:
+            return tabla, col, "RLS", status, body
+
+        # Si devuelve 200, la columna probablemente existe
+        # Pero no se puede distinguir: tabla vacía vs RLS silenciando vs sin acceso
+        if status == 200 and body:
+            try:
+                data = json.loads(body)
+                if isinstance(data, list):
+                    # Status 200 con lista = columna existe
+                    return tabla, col, "EXISTS", status, body
+            except:
+                pass
+
+        # Cualquier otro error (4xx, 5xx) sin ser 42703 es ambiguo con SELECT
+        if status and status >= 400 and "42703" not in body:
+            return tabla, col, None, status, body
+
+        return tabla, col, None, status, body
+
+    def probe_col_insert(tabla, col):
+        """
+        Enumera columnas via INSERT error-based (más confiable con RLS).
+        PostgreSQL devuelve diferentes códigos de error que indican si la columna existe:
+          PGRST204 (42P01) → columna NO existe
+          22xxx              → columna EXISTE pero tipo de dato rechaza el valor
+          23xxx              → columna EXISTE pero violó constraint
+          42501              → columna EXISTE pero RLS lo bloqueó
+          201                → columna EXISTE y sin RLS en escritura
+        """
         time.sleep(delay)
         payload = json.dumps({col: "supabase_enum_test"})
         status, body = req_post(session, f"{base}/{tabla}", headers, payload)
 
         if body is None:
-            return tabla, col, None
-        if "Could not find" in body and "column" in body:
-            return tabla, col, None
-        if "42501" in body or "row-level security" in body:
-            return tabla, col, "RLS"
+            return tabla, col, None, status, body
+
+        if not body:
+            return tabla, col, None, status, body
+
+        body_lower = body.lower()
+
+        # ============================================================================
+        # COLUMNA NO EXISTE - códigos PostgreSQL que lo indican definitivamente
+        # ============================================================================
+        # PGRST204 = PostgREST error para columna no encontrada
+        # 42P04 = undefined column
+        if "pgrst204" in body_lower or "42p04" in body_lower or \
+           ("could not find" in body_lower and "column" in body_lower) or \
+           ("column" in body_lower and "does not exist" in body_lower) or \
+           ("undefined column" in body_lower):
+            return tabla, col, None, status, body
+
+        # ============================================================================
+        # COLUMNA EXISTE - códigos PostgreSQL que lo indican
+        # ============================================================================
+
+        # 42501 = RLS policy violation o permission denied
+        if "42501" in body or "permission denied" in body_lower or \
+           "row-level security" in body_lower or "violates row-level security" in body_lower:
+            return tabla, col, "RLS", status, body
+
+        # 22xxx = Data type error (columna existe pero tipo no acepta el valor de test)
+        # 22P02 = invalid input syntax (ej: numeric, uuid, etc)
+        # 22007 = invalid datetime format
+        # 22008 = datetime field overflow
+        # 22001 = string data right truncation
+        if re.match(r".*\"22[0-9A-F]{2}\".*", body) or "22P02" in body or "22007" in body or \
+           "invalid input syntax" in body_lower or "invalid input value" in body_lower:
+            return tabla, col, "DATATYPE", status, body
+
+        # 23xxx = Constraint violation (columna existe pero violó PK, FK, CHECK, etc)
         try:
             code = json.loads(body).get("code", "")
-            if code.startswith("23"):
-                return tabla, col, "CONSTRAINT"
+            if code and code.startswith("23"):
+                return tabla, col, "CONSTRAINT", status, body
         except Exception:
             pass
+
+        # INSERT exitoso (201) - columna EXISTE y sin RLS en escritura
         if status == 201:
-            return tabla, col, "INSERT_OK"
-        return tabla, col, None
+            return tabla, col, "INSERT_OK", status, body
+
+        # Si status es 400 o 200 pero sin ser "column not found", probablemente existe
+        # pero hubo un error desconocido
+        if status == 400 and "column" not in body_lower and "does not exist" not in body_lower:
+            return tabla, col, None, status, body
+
+        return tabla, col, None, status, body
+
+    probe_col = probe_col_select if method == "select" else probe_col_insert
 
     for tabla in sorted(tablas):
         print(f"  {c(C.BOLD, '-> ' + tabla)}")
@@ -314,7 +411,7 @@ def fase_columnas(session, base, headers, tablas, col_wordlist, threads, rate):
         with ThreadPoolExecutor(max_workers=threads) as ex:
             futures = {ex.submit(probe_col, tabla, col): col for col in col_wordlist}
             for future in as_completed(futures):
-                t, col, resultado = future.result()
+                t, col, resultado, status, body = future.result()
                 with lock:
                     done_count[0] += 1
                     if resultado is not None:
@@ -323,8 +420,21 @@ def fase_columnas(session, base, headers, tablas, col_wordlist, threads, rate):
                             print(f"\r    {c(C.RED, '[!]')} {col} {c(C.RED, '-> INSERT exitoso - sin RLS en escritura!')}          ")
                         elif resultado == "CONSTRAINT":
                             print(f"\r    {c(C.YELLOW, '->')} {col} {c(C.YELLOW, '(existe, constraint)')}          ")
+                        elif resultado == "DATATYPE":
+                            print(f"\r    {c(C.YELLOW, '->')} {col} {c(C.GREEN, '(existe, tipo_dato)')}          ")
+                        elif resultado == "EXISTS":
+                            print(f"\r    {c(C.YELLOW, '->')} {col} {c(C.GREEN, '(existe)')}          ")
                         else:
                             print(f"\r    {c(C.YELLOW, '->')} {col} {c(C.GREEN, '(existe)')}          ")
+                        if debug and body:
+                            # Mostrar respuesta en modo debug
+                            respuesta_corta = body[:150].replace("\n", " ")
+                            print(f"         {c(C.BLUE, f'→ {respuesta_corta}')}")
+                    elif debug and status and status >= 400 and body:
+                        # En modo debug, mostrar errores que podrían significar que la columna existe
+                        respuesta_corta = body[:100].replace("\n", " ")
+                        print(f"    {c(C.BLUE, '[?]')} {col} {c(C.BLUE, f'(HTTP {status})')}          ")
+                        print(f"         {c(C.BLUE, f'→ {respuesta_corta}')}")
                     print(f"\r    Progreso: {done_count[0]}/{len(col_wordlist)}", end="", flush=True)
 
         print(f"\r    Progreso: {len(col_wordlist)}/{len(col_wordlist)} - completado      ")
@@ -398,6 +508,10 @@ def resumen(hints, accesibles, columnas):
                         indicador = c(C.RED, "sin RLS en escritura")
                     elif tipo == "CONSTRAINT":
                         indicador = c(C.YELLOW, "existe (constraint)")
+                    elif tipo == "DATATYPE":
+                        indicador = c(C.YELLOW, "existe (tipo_dato)")
+                    elif tipo == "RLS":
+                        indicador = c(C.YELLOW, "existe (RLS)")
                     else:
                         indicador = c(C.GREEN, "existe")
                     print(f"        {col:<25} {indicador}")
@@ -425,6 +539,10 @@ def main():
     parser.add_argument("-t",  "--threads",   type=int,   default=10,  help="Threads (default: 10)")
     parser.add_argument("-r",  "--rate",      type=float, default=10,  help="Req/s (default: 10)")
     parser.add_argument("--columnas",   action="store_true", help="Activar enumeracion de columnas")
+    parser.add_argument("--tabla",      type=str,   default=None, help="Buscar columnas solo en esta tabla (requiere --columnas)")
+    parser.add_argument("--method-col", choices=["select", "insert"], default="insert",
+                        help="Método para enumerar columnas: 'insert' (defecto, más confiable) o 'select' (experimental)")
+    parser.add_argument("--debug-col",  action="store_true", help="Mostrar respuestas HTTP detalladas en enumeracion de columnas")
     parser.add_argument("--no-detalle", action="store_true", help="Saltar fase 3")
 
     args = parser.parse_args()
@@ -432,8 +550,31 @@ def main():
     base      = normalize_base(args.url)
     headers   = make_headers(args.key)
     wl_tablas = load_wordlist(args.wordlist)
-    wl_cols   = load_wordlist(args.wordlist_cols) if args.columnas else []
+    wl_cols   = load_wordlist(args.wordlist_cols) if (args.columnas or args.tabla) else []
 
+    # Modo "tabla específica" - solo buscar columnas en una tabla
+    if args.tabla:
+        print(c(C.CYAN + C.BOLD, """
+  +------------------------------------------+
+  |        supabase_enum.py                  |
+  |   PostgREST schema enumeration tool      |
+  +------------------------------------------+"""))
+        print(f"\n  {c(C.BOLD, 'Target:')}          {redact_url(base)}")
+        print(f"  {c(C.BOLD, 'Tabla:')}           {args.tabla}")
+        print(f"  {c(C.BOLD, 'Método columnas:')} {args.method_col}")
+        print(f"  {c(C.BOLD, 'Wordlist cols:')}  {filename_only(args.wordlist_cols)} ({len(wl_cols)} palabras)")
+        print(f"  {c(C.BOLD, 'Threads:')}         {args.threads}")
+        print(f"  {c(C.BOLD, 'Rate:')}            {args.rate} req/s\n")
+
+        session = requests.Session()
+        session.headers.update({"User-Agent": "supabase-enum/2.0"})
+        fingerprint(session, base, headers)
+
+        columnas = fase_columnas(session, base, headers, [args.tabla], wl_cols, args.threads, args.rate, debug=args.debug_col, method=args.method_col)
+        resumen({}, {}, columnas)
+        return
+
+    # Modo normal - ejecución completa
     banner(base, args.wordlist, args.wordlist_cols if args.columnas else None,
            len(wl_tablas), len(wl_cols), args.threads, args.rate, args.key)
 
@@ -452,7 +593,7 @@ def main():
     columnas = {}
     if args.columnas:
         tablas_para_cols = sorted(set(hints.keys()) | set(accesibles.keys()))
-        columnas = fase_columnas(session, base, headers, tablas_para_cols, wl_cols, args.threads, args.rate)
+        columnas = fase_columnas(session, base, headers, tablas_para_cols, wl_cols, args.threads, args.rate, debug=args.debug_col, method=args.method_col)
 
     resumen(hints, accesibles, columnas)
 
